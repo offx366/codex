@@ -968,6 +968,12 @@ pub async fn existing_rollout_path(path: &Path) -> Option<PathBuf> {
     path::existing_rollout_path(path).await
 }
 
+pub(crate) async fn existing_rollout_len(path: &Path) -> Option<u64> {
+    path::existing_rollout_with_metadata(path)
+        .await
+        .map(|(_, metadata)| metadata.len())
+}
+
 mod path {
     use std::ffi::OsStr;
     use std::fs::Metadata;

@@ -49,6 +49,35 @@ async fn load_rollout_items_reads_compressed_rollout() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn bounded_rollout_load_enforces_decoded_compressed_size() -> anyhow::Result<()> {
+    let home = TempDir::new()?;
+    let uuid = Uuid::from_u128(2);
+    let thread_id = ThreadId::from_string(&uuid.to_string())?;
+    let rollout_path = rollout_path(home.path(), "2025-01-03T12-00-00", uuid);
+    write_rollout(&rollout_path, thread_id, "hello compressed")?;
+    let decoded_bytes = fs::metadata(&rollout_path)?.len();
+    compress_now(&rollout_path)?;
+
+    let (items, loaded_thread_id, parse_errors) = RolloutRecorder::load_rollout_items_bounded(
+        &rollout_path,
+        /*max_bytes*/ decoded_bytes,
+    )
+    .await?;
+    assert_eq!(loaded_thread_id, Some(thread_id));
+    assert_eq!(parse_errors, 0);
+    assert_eq!(items.len(), 2);
+
+    let err = RolloutRecorder::load_rollout_items_bounded(
+        &rollout_path,
+        /*max_bytes*/ decoded_bytes - 1,
+    )
+    .await
+    .expect_err("oversized decoded rollout should be rejected");
+    assert_eq!(err.kind(), std::io::ErrorKind::FileTooLarge);
+    Ok(())
+}
+
+#[tokio::test]
 async fn read_session_meta_line_stops_before_invalid_utf8_tail() -> anyhow::Result<()> {
     let home = TempDir::new()?;
     let uuid = Uuid::from_u128(16);

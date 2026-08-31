@@ -136,6 +136,12 @@ enum RolloutCmd {
     },
 }
 
+#[derive(Clone, Copy)]
+enum RolloutLoadBudget {
+    Unlimited,
+    MaxBytes(u64),
+}
+
 /// Observable state for the background rollout writer task.
 struct RolloutWriterTask {
     handle: Mutex<Option<JoinHandle<()>>>,
@@ -181,6 +187,13 @@ impl RolloutWriterTask {
 
 fn clone_io_error(err: &IoError) -> IoError {
     IoError::new(err.kind(), err.to_string())
+}
+
+fn rollout_load_limit_error(max_bytes: u64) -> IoError {
+    IoError::new(
+        std::io::ErrorKind::FileTooLarge,
+        format!("rollout history exceeds the {max_bytes}-byte load limit"),
+    )
 }
 
 impl RolloutRecorderParams {
@@ -1026,13 +1039,47 @@ impl RolloutRecorder {
     pub async fn load_rollout_items(
         path: &Path,
     ) -> std::io::Result<(Vec<RolloutItem>, Option<ThreadId>, usize)> {
+        Self::load_rollout_items_with_budget(path, RolloutLoadBudget::Unlimited).await
+    }
+
+    /// Loads rollout items while refusing to replay more than `max_bytes` of rollout history.
+    ///
+    /// Files already larger than the limit are rejected from metadata before parsing. Compressed
+    /// rollouts are additionally checked against their decoded JSONL bytes as lines are read.
+    pub async fn load_rollout_items_bounded(
+        path: &Path,
+        max_bytes: u64,
+    ) -> std::io::Result<(Vec<RolloutItem>, Option<ThreadId>, usize)> {
+        Self::load_rollout_items_with_budget(path, RolloutLoadBudget::MaxBytes(max_bytes)).await
+    }
+
+    async fn load_rollout_items_with_budget(
+        path: &Path,
+        budget: RolloutLoadBudget,
+    ) -> std::io::Result<(Vec<RolloutItem>, Option<ThreadId>, usize)> {
         trace!("Resuming rollout from {path:?}");
+        if let RolloutLoadBudget::MaxBytes(max_bytes) = budget
+            && compression::existing_rollout_len(path)
+                .await
+                .is_some_and(|len| len > max_bytes)
+        {
+            return Err(rollout_load_limit_error(max_bytes));
+        }
         let mut items: Vec<RolloutItem> = Vec::new();
         let mut thread_id: Option<ThreadId> = None;
         let mut parse_errors = 0usize;
         let mut reader = compression::open_rollout_line_reader(path).await?;
         let mut saw_non_empty_line = false;
+        let mut bytes_read = 0u64;
         while let Some(line) = reader.next_line().await? {
+            bytes_read = bytes_read
+                .saturating_add(line.len() as u64)
+                .saturating_add(1);
+            if let RolloutLoadBudget::MaxBytes(max_bytes) = budget
+                && bytes_read > max_bytes
+            {
+                return Err(rollout_load_limit_error(max_bytes));
+            }
             if line.trim().is_empty() {
                 continue;
             }

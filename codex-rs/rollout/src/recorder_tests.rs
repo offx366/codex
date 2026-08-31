@@ -139,6 +139,40 @@ fn write_session_file(root: &Path, ts: &str, uuid: Uuid) -> std::io::Result<Path
     Ok(path)
 }
 
+#[tokio::test]
+async fn bounded_rollout_load_enforces_plain_file_size() -> std::io::Result<()> {
+    let home = TempDir::new().expect("temp dir");
+    let uuid = Uuid::new_v4();
+    let thread_id = ThreadId::from_string(&uuid.to_string()).expect("thread id");
+    let rollout_path = write_session_file(home.path(), "2025-01-03T12-00-00", uuid)?;
+    let rollout_bytes = fs::metadata(&rollout_path)?.len();
+
+    let (items, loaded_thread_id, parse_errors) = RolloutRecorder::load_rollout_items_bounded(
+        &rollout_path,
+        /*max_bytes*/ rollout_bytes,
+    )
+    .await?;
+    assert_eq!(loaded_thread_id, Some(thread_id));
+    assert_eq!(parse_errors, 0);
+    assert_eq!(items.len(), 2);
+
+    let err = RolloutRecorder::load_rollout_items_bounded(
+        &rollout_path,
+        /*max_bytes*/ rollout_bytes - 1,
+    )
+    .await
+    .expect_err("oversized rollout should be rejected");
+    assert_eq!(err.kind(), std::io::ErrorKind::FileTooLarge);
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "rollout history exceeds the {}-byte load limit",
+            rollout_bytes - 1
+        )
+    );
+    Ok(())
+}
+
 #[test]
 fn append_repair_terminates_nonempty_rollout_tail() -> std::io::Result<()> {
     let home = TempDir::new().expect("temp dir");
