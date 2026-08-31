@@ -27,6 +27,8 @@ use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 use crate::error::reject_paginated_history_mode;
 
+const MAX_LEGACY_HISTORY_LOAD_BYTES: u64 = 100 * 1024 * 1024;
+
 pub(super) async fn read_thread(
     store: &LocalThreadStore,
     params: ReadThreadParams,
@@ -280,11 +282,25 @@ async fn read_thread_from_rollout_path(
 pub(super) async fn load_history_items(
     path: &std::path::Path,
 ) -> ThreadStoreResult<Vec<codex_rollout::RolloutItem>> {
-    let (items, _, _) = RolloutRecorder::load_rollout_items(path)
-        .await
-        .map_err(|err| ThreadStoreError::Internal {
-            message: format!("failed to load thread history {}: {err}", path.display()),
-        })?;
+    let (items, _, _) = RolloutRecorder::load_rollout_items_bounded(
+        path,
+        /*max_bytes*/ MAX_LEGACY_HISTORY_LOAD_BYTES,
+    )
+    .await
+    .map_err(|err| {
+        if err.kind() == std::io::ErrorKind::FileTooLarge {
+            ThreadStoreError::InvalidRequest {
+                message: format!(
+                    "thread history exceeds the {} MiB safe full-history limit; full replay was refused to protect app-server memory (the rollout was not modified)",
+                    MAX_LEGACY_HISTORY_LOAD_BYTES / (1024 * 1024)
+                ),
+            }
+        } else {
+            ThreadStoreError::Internal {
+                message: format!("failed to load thread history {}: {err}", path.display()),
+            }
+        }
+    })?;
     Ok(items)
 }
 
@@ -522,6 +538,7 @@ fn parse_rfc3339_non_optional(value: &str) -> Option<DateTime<Utc>> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
     use std::io::Write;
     use std::path::PathBuf;
 
@@ -549,6 +566,26 @@ mod tests {
     use crate::local::test_support::write_session_file;
     use crate::local::test_support::write_session_file_with_fork;
     use crate::local::test_support::write_session_file_with_history_mode;
+
+    #[tokio::test]
+    async fn load_history_items_refuses_oversized_rollout() {
+        let home = TempDir::new().expect("temp dir");
+        let rollout_path = home.path().join("oversized-rollout.jsonl");
+        let file = File::create(&rollout_path).expect("create sparse rollout");
+        file.set_len(MAX_LEGACY_HISTORY_LOAD_BYTES + 1)
+            .expect("extend sparse rollout");
+
+        let err = load_history_items(&rollout_path)
+            .await
+            .expect_err("oversized history should fail closed");
+        let ThreadStoreError::InvalidRequest { message } = err else {
+            panic!("expected invalid request error");
+        };
+        assert_eq!(
+            message,
+            "thread history exceeds the 100 MiB safe full-history limit; full replay was refused to protect app-server memory (the rollout was not modified)"
+        );
+    }
 
     #[tokio::test]
     async fn read_thread_returns_active_rollout_summary() {
