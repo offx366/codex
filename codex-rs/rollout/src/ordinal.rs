@@ -8,9 +8,11 @@ use std::path::Path;
 
 use codex_protocol::protocol::HistoryPosition;
 use codex_protocol::protocol::ThreadHistoryMode;
+use serde_json::Value;
 
 use crate::RolloutItem;
 use crate::RolloutLine;
+use crate::decode_rollout_line;
 use crate::reverse_jsonl_scanner::ReverseJsonlScanner;
 use crate::reverse_jsonl_scanner::ScanOutcome;
 
@@ -67,8 +69,11 @@ pub(crate) fn ordinal_state_for_rollout(
 
     let mut scanner = ReverseJsonlScanner::new(file)?;
     let record = loop {
-        match scanner.scan_next::<RolloutLine>()? {
-            Some(ScanOutcome::Parsed(record)) => break record,
+        match scanner.scan_next::<Value>()? {
+            Some(ScanOutcome::Parsed(value)) => match decode_rollout_line(value) {
+                Ok(record) => break record,
+                Err(_) => continue,
+            },
             Some(ScanOutcome::Rejected(_)) => continue,
             None => {
                 return Err(io::Error::other(format!(
